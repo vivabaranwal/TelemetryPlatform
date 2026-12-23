@@ -1,262 +1,158 @@
 # TelemetryPlatform
 
-Production-grade, high-throughput IoT telemetry processing pipeline and real-time dashboard engine for aerospace component testing (hydraulic pumps, fuel flow regulators, landing gear actuators).
+**Live demo:** LIVE_URL &nbsp;·&nbsp; Deploy it yourself: [DEPLOY.md](DEPLOY.md)
 
-Built with .NET 8, ASP.NET Core SignalR, PostgreSQL, and a React + Vite + uPlot front-end dashboard.
-
----
-
-## Architecture Overview
-
-```
-+-----------------------------------------------------------------------------+
-|                               FRONTEND LAYER                                |
-|                                                                             |
-|   React 19 + TypeScript + Vite + Tailwind CSS + uPlot + SheetJS (XLSX)      |
-|   - Real-time streaming charts (60 FPS direct canvas updates)               |
-|   - Visual threshold indicators and critical zone shading                   |
-|   - In-process simulation control HUD button                                |
-|   - Per-sensor warning history drawer with severity/duration filters        |
-|   - Excel data export capability                                            |
-+-----------------------------------------------------------------------------+
-                                       ^
-                                       | WebSockets / SignalR
-                                       v
-+-----------------------------------------------------------------------------+
-|                                BACKEND API                                  |
-|                                                                             |
-|   ASP.NET Core Web API + SignalR TelemetryHub                               |
-|   - POST /api/simulation/start | stop | status                            |
-|   - GET  /health                                                            |
-|   - SignalR Hub: ws://localhost:5000/hubs/telemetry                         |
-+-----------------------------------------------------------------------------+
-                                       |
-                                       v
-+-----------------------------------------------------------------------------+
-|                             IN-MEMORY PIPELINE                              |
-|                                                                             |
-|   ITelemetryChannel (System.Threading.Channels.Channel<TelemetryPoint>)     |
-|   - Capacity: 8,192 items, BoundedChannelFullMode.DropOldest                |
-|   - Decouples incoming telemetry ingestion from worker processing           |
-+-----------------------------------------------------------------------------+
-                                       |
-                                       v
-+-----------------------------------------------------------------------------+
-|                           PROCESSING WORKER                                 |
-|                                                                             |
-|   TelemetryProcessingWorker (IHostedService)                                |
-|   - AnomalyDetectionService: Welford online algorithm (Z-Score + Absolute) |
-|   - SignalR Alert Broadcaster                                               |
-|   - BulkCopyWriter: High-performance PostgreSQL binary COPY persistence     |
-+-----------------------------------------------------------------------------+
-                                       |
-                                       v
-+-----------------------------------------------------------------------------+
-|                             DATABASE LAYER                                  |
-|                                                                             |
-|   PostgreSQL time-series table (sensor_readings)                            |
-+-----------------------------------------------------------------------------+
-```
+Real-time telemetry pipeline and dashboard for simulated aerospace components (hydraulic pumps,
+fuel flow regulators, landing gear actuators). A .NET 8 backend ingests sensor readings through a
+bounded in-memory channel, runs anomaly detection on every reading, stores a sample in PostgreSQL
+and streams data, alerts and pipeline metrics to a React dashboard over SignalR.
 
 ---
 
-## Project Structure
+## Features (what the code does)
 
-```
-HAL_project/
-├── .gitignore
-├── README.md
-├── TelemetryPlatform/                  # .NET 8 Backend Solution
-│   ├── TelemetryPlatform.sln
-│   ├── src/
-│   │   ├── TelemetryPlatform.Domain/          # Core domain models (TelemetryPoint, interfaces)
-│   │   ├── TelemetryPlatform.Application/     # Anomaly detection, RingBuffer, Welford engine
-│   │   ├── TelemetryPlatform.Infrastructure/  # Channel singleton, SignalR hub, BulkCopyWriter, SimulationService
-│   │   └── TelemetryPlatform.Api/             # ASP.NET Core API controllers, composition root
-│   ├── tools/
-│   │   └── SensorSimulator/                   # Standalone CLI sensor simulation executable
-│   └── tests/
-│       ├── TelemetryPlatform.Domain.Tests/
-│       ├── TelemetryPlatform.Application.Tests/
-│       └── TelemetryPlatform.Infrastructure.Tests/
-└── telemetry-dashboard/                # React Front-End Dashboard
-    ├── package.json
-    ├── vite.config.ts
-    └── src/
-        ├── App.tsx                        # Main dashboard layout and HUD
-        ├── components/
-        │   ├── StreamingChart.tsx         # High-performance uPlot chart component
-        │   ├── AlertFeed.tsx              # Real-time anomaly notification feed
-        │   ├── WarningPanel.tsx           # Per-sensor warning history drawer
-        │   └── SimulationButton.tsx       # Start/stop simulation control HUD button
-        └── services/
-            ├── signalr.ts                 # SignalR hub connection manager
-            └── warningStore.ts            # Zero-render module-level alert store
-```
+- **In-process simulation**: 10 sensors × 100 Hz = 1,000 packets/s (sine wave + Gaussian noise, random spikes), started and stopped from the dashboard. A run stops by itself after 15 minutes, or after 2 minutes with no dashboard connected.
+- **Bounded channel** (`System.Threading.Channels`, 8,192 items, DropOldest) between producers and a single processing worker; drops are counted.
+- **Anomaly detection on every point**: rolling mean and standard deviation (Welford's method over a 100-sample window per sensor, O(window) per point, no allocations) combined with an absolute limit. Severities: Warning (z ≥ 2), High (z ≥ 3 or value above the limit), Critical (both).
+- **Live streaming over SignalR**: 1 in 10 points per sensor to the charts, every alert, and a metrics frame once per second.
+- **Pipeline metrics HUD**: ingest rate, enqueue-to-broadcast latency p50/p95/p99, queue depth, dropped count, viewers, stored rows.
+- **PostgreSQL persistence** with Npgsql binary COPY in batches, sampled (1 in 10 points per sensor by default) and with a 6-hour retention job, so a free 0.5 GB database stays small. Optional: without a database the app runs with persistence off.
+- **Dashboard**: uPlot canvas charts updated outside React's render cycle, threshold line and critical zone, connection state pill (connecting / waking server / live / reconnecting), free-tier wake-up banner, anomaly feed, per-sensor warning drawer with duration and severity filters and Excel (.xlsx) export.
+- **Hardening for a public URL**: CORS limited to the dashboard and its Vercel previews, per-IP rate limits, request size limits, security headers, no stack traces in production, Swagger off in production. See [DEPLOY.md § Security](DEPLOY.md#8-security).
+- **Tests**: 88 xUnit tests (domain layout, ring buffer and detection, persistence batching/sampling/retention, auto-stop, SignalR broadcasting, connection-string parsing, API security rules) and a GitHub Actions workflow.
 
----
+## Measured performance
 
-## Key Features
+`tools/LoadTest` pushes packets at a fixed rate through the same channel → worker → anomaly detection →
+SignalR broadcast path the API uses (shared DI setup; no database, no connected clients) and measures
+the time from channel enqueue to broadcast dispatch for every point.
 
-### 1. High-Throughput Telemetry Pipeline
-- 16-byte memory layout for TelemetryPoint struct (4 points per 64-byte CPU cache line).
-- Thread-safe bounded channel buffer configured with DropOldest for low-latency real-time processing.
-- PostgreSQL binary COPY writer for database ingestion.
+Measured on **a 4-core cloud Linux VM** (Intel Xeon @ 2.10 GHz, 16 GB RAM, Ubuntu 24.04, .NET 8.0.34, Release build), 2026-12-23:
 
-### 2. Real-Time Anomaly Detection
-- Welford's algorithm calculates running mean and standard deviation in O(1) time without heap allocations.
-- Dual-trigger alert evaluation:
-  - Z-Score threshold (Warning >= 2.0, Critical >= 3.0).
-  - Absolute value threshold (e.g., Hydraulic Pump pressure > 3,500 psi).
+| Target rate | Duration | Achieved ingest | Dropped | p50 | p95 | p99 | max |
+|---|---|---|---|---|---|---|---|
+| 1,000 packets/s | 30 s | 1,000 packets/s | 0 | 0.124 ms | 0.195 ms | 0.261 ms | 7.70 ms |
+| 10,000 packets/s | 20 s | 10,000 packets/s | 0 | 0.118 ms | 0.186 ms | 0.241 ms | 6.37 ms |
+| 50,000 packets/s | 20 s | 50,015 packets/s | 0 | 0.115 ms | 0.197 ms | 0.260 ms | 4.13 ms |
 
-### 3. Dashboard Visuals and Performance
-- Canvas-rendered uPlot streaming charts updating at 60 FPS via direct DOM mutation.
-- Canvas-based threshold indicators (dashed critical threshold line, shaded critical region, labels).
-- Modular design keeping packet handling separated from React state re-renders.
+Raw output: [docs/benchmarks/loadtest-2026-12-23.txt](docs/benchmarks/loadtest-2026-12-23.txt). What these numbers do **not**
+include: network transfer to browsers, many connected clients, or database writes (persistence runs on its
+own background writer and is off in the load test). On a Render free instance (0.1 CPU) the live numbers
+will be higher; the HUD shows the real values of the deployed server.
 
-### 4. Per-Sensor Warning History and Excel Export
-- Per-sensor warning button with live badge counter.
-- Slide-out Warning Panel with duration filter (1min, 5min, 15min, All) and severity toggles (WARNING, CRITICAL).
-- Excel export (.xlsx) generating Warnings and Summary sheets via SheetJS.
+Reproduce:
 
-### 5. In-Process Simulation Control
-- Dashboard HUD button to start and stop simulation via REST API.
-- Back-end SimulationService running multi-sensor waveform physics in-process.
-
----
-
-## Tech Stack
-
-| Layer | Technology |
-|---|---|
-| Backend Framework | .NET 8, ASP.NET Core Web API |
-| Real-Time Transport | ASP.NET Core SignalR (WebSockets) |
-| Database | PostgreSQL 15+ via Npgsql |
-| Frontend Framework | React 19, TypeScript, Vite |
-| Styling | Tailwind CSS |
-| Charting | uPlot |
-| Data Export | SheetJS (xlsx) |
-| Icons | Lucide React |
-
----
-
-## Prerequisites
-
-- .NET 8.0 SDK
-- Node.js 18+ and npm
-- PostgreSQL 15+ (required if database persistence is enabled)
-
----
-
-## Setup and Installation
-
-### 1. Repository Setup
-```bash
-git clone https://github.com/vivabaranwal/TelemetryPlatform.git
-cd TelemetryPlatform
-```
-
-### 2. Backend Setup
 ```bash
 cd TelemetryPlatform
-dotnet restore TelemetryPlatform.sln
-dotnet build TelemetryPlatform.sln
+dotnet run -c Release --project tools/LoadTest -- --rate 1000 --seconds 30
 ```
 
-Set your PostgreSQL connection string in `TelemetryPlatform/src/TelemetryPlatform.Api/appsettings.json` or via user secrets:
-```json
-{
-  "ConnectionStrings": {
-    "TelemetryDb": "Host=localhost;Port=5432;Database=telemetry_db;Username=postgres;Password=your_password"
-  }
-}
+---
+
+## Architecture
+
+```
+ Vercel                                Render (Docker, .NET 8)                         Neon
++-------------------+  HTTPS + WSS   +--------------------------------------------+   +-------------+
+| React 19 + Vite   | <------------> | ASP.NET Core API + SignalR /hubs/telemetry |   | PostgreSQL  |
+| uPlot charts      |                |                                            |   | sensor_     |
+| metrics HUD       |                |  SimulationService (10 sensors x 100 Hz)   |   | readings    |
+| alert feed        |                |        |                                   |   +-------------+
+| Excel export      |                |        v                                   |          ^
++-------------------+                |  Channel<TelemetryPoint> (8192, DropOldest)|          |
+                                     |        v                                   |          |
+                                     |  TelemetryProcessingWorker                 |          |
+                                     |   - anomaly detection (every point)        |          |
+                                     |   - broadcast 1 in 10 + alerts ------------+--> dashboards
+                                     |   - persist 1 in 10 --> BulkCopyWriter ----+--(COPY)--+
+                                     |  MetricsBroadcaster (1/s)                  |
+                                     |  RetentionCleanupService (every 10 min)    |
+                                     +--------------------------------------------+
 ```
 
-Start the API server:
+Endpoints:
+- `GET /health`: status, `db` (`ok`, `connecting`, `error` or `not configured`), simulation state, counters. Never queries the database.
+- `GET /api/simulation/status`, `POST /api/simulation/start`, `POST /api/simulation/stop` (409 if already in that state, 429 when rate limited).
+- SignalR hub `/hubs/telemetry`: server → client `ReceiveTelemetry`, `ReceiveAlert`, `ReceiveMetrics`. Client → server `SendTelemetry` only when `Ingestion__AllowHubIngest=true` (off by default).
+
+## Project structure
+
+```
+TelemetryPlatform/                       .NET 8 solution
+  src/
+    TelemetryPlatform.Domain/            TelemetryPoint (20-byte packed struct), interfaces
+    TelemetryPlatform.Application/       anomaly detection, ring buffer, DTOs, latency metrics
+    TelemetryPlatform.Infrastructure/    channel, worker, SignalR hub, simulation, persistence, retention
+    TelemetryPlatform.Api/               composition root, controllers, CORS / rate limits / security
+  tools/
+    LoadTest/                            throughput and latency measurement
+    SensorSimulator/                     external WebSocket simulator (needs Ingestion__AllowHubIngest=true)
+  tests/                                 Domain, Application, Infrastructure and Api test projects
+  Dockerfile
+telemetry-dashboard/                     React 19 + TypeScript + Vite + Tailwind + uPlot
+docs/mockups/                            early HTML mockups
+docs/benchmarks/                         load test output
+render.yaml                              Render Blueprint (optional)
+DEPLOY.md                                free-tier deployment guide
+```
+
+## Run locally
+
+Prerequisites: .NET 8 SDK, Node.js 20+ (22 recommended). PostgreSQL is optional.
+
 ```bash
+# API on http://localhost:8080
+cd TelemetryPlatform
 dotnet run --project src/TelemetryPlatform.Api
-```
 
-Backend URLs:
-- API Server: `http://localhost:5000`
-- Swagger UI: `http://localhost:5000/swagger`
-- SignalR Hub: `ws://localhost:5000/hubs/telemetry`
-
-### 3. Frontend Setup
-In a new terminal window:
-```bash
+# Dashboard on http://localhost:5173 (talks to http://localhost:8080 by default)
 cd telemetry-dashboard
-npm install
+npm ci
 npm run dev
 ```
 
-Dashboard URL:
-- Dashboard: `http://localhost:5173`
+Open the dashboard and press **Start simulation**. Without a database the API logs a warning and
+`/health` shows `"db": "not configured"`; charts, alerts and the HUD still work. To store data locally,
+set a connection string as a user secret (Development only) or an env var:
 
----
-
-## Running the Simulation
-
-### Option A: Via Dashboard UI (Recommended)
-1. Open `http://localhost:5173`.
-2. Click the green **Start Simulation** button in the top HUD bar.
-3. The button turns red (**Stop Simulation**), and telemetry data streams into the charts.
-4. Click **Stop Simulation** to pause data streaming.
-
-### Option B: Standalone CLI Tool
-Alternatively, run the console simulator directly:
 ```bash
-cd TelemetryPlatform
-dotnet run --project tools/SensorSimulator -- --sensors 10 --hz 100 --url ws://localhost:5000/hubs/telemetry
+dotnet user-secrets --project src/TelemetryPlatform.Api set "ConnectionStrings:TelemetryDb" "Host=localhost;Database=telemetry;Username=postgres;Password=<your local password>"
 ```
 
-CLI Parameters:
-- `--sensors`: Number of simulated sensors (Default: 10).
-- `--hz`: Sampling rate per sensor in Hz (Default: 100).
-- `--spike-probability`: Per-packet anomaly spike probability (Default: 0.003).
+All settings and their defaults are listed in [.env.example](.env.example) and [DEPLOY.md](DEPLOY.md#3-environment-variables).
 
----
+## Tests
 
-## Sensor Profiles and Thresholds
+```bash
+cd TelemetryPlatform && dotnet test TelemetryPlatform.sln
+cd telemetry-dashboard && npm run lint && npm run build
+```
 
-| Sensor ID | Sensor Name | Engineering Unit | Normal Range | Critical Threshold |
+## Sensor profiles and thresholds (dashboard)
+
+| Sensor ID | Name | Unit | Normal range | Chart threshold |
 |---|---|---|---|---|
-| 0 | Hydraulic Pump A | psi | 1,500 - 2,500 | 3,500 psi |
-| 1 | Fuel Regulator 1 | g/s | 1,200 - 1,800 | 1,800 g/s |
-| 2 | Landing Gear Actuator | mm | 1,400 - 2,200 | 3,200 mm |
-| 3 | Hydraulic Pump B | psi | 1,500 - 2,500 | 3,500 psi |
-| 4 | Fuel Regulator 2 | g/s | 1,200 - 1,800 | 1,800 g/s |
-| 5 | Aileron Actuator L | mm | 1,400 - 2,200 | 3,000 mm |
+| 0 | Hydraulic Pump A | psi | 1,500 - 2,500 | 3,500 |
+| 1 | Fuel Regulator 1 | g/s | 1,200 - 1,800 | 1,800 |
+| 2 | Landing Gear Actuator | mm | 1,400 - 2,200 | 3,200 |
+| 3 | Hydraulic Pump B | psi | 1,500 - 2,500 | 3,500 |
+| 4 | Fuel Regulator 2 | g/s | 1,200 - 1,800 | 1,800 |
+| 5 | Aileron Actuator L | mm | 1,400 - 2,200 | 3,000 |
 
----
+The simulation runs 10 sensors; the dashboard charts the first six. The backend's absolute alert
+limit is one value for all sensors (`AnomalyDetection__AbsoluteThreshold`, default 3,500); the
+per-chart lines are visual guides.
 
-## API Endpoints
+## Tech stack
 
-### Simulation Control
-- `GET /api/simulation/status` - Returns current running state, started timestamp, packets sent, and active sensor count.
-- `POST /api/simulation/start` - Starts the in-process simulation loop. Returns 409 Conflict if already running.
-- `POST /api/simulation/stop` - Stops the simulation loop gracefully. Returns 409 Conflict if already stopped.
-
-### Diagnostics
-- `GET /health` - Returns service status, channel buffer depth, total packets received, and total packets dropped.
-
----
-
-## Verification and Testing
-
-Execute backend automated test suites:
-```bash
-cd TelemetryPlatform
-dotnet test TelemetryPlatform.sln --verbosity normal
-```
-
-Test projects included:
-- `TelemetryPlatform.Domain.Tests`: Memory layout and struct invariant tests.
-- `TelemetryPlatform.Application.Tests`: RingBuffer and Welford algorithm tests.
-- `TelemetryPlatform.Infrastructure.Tests`: Channel throughput and integration tests.
-
----
+| Layer | Technology |
+|---|---|
+| Backend | .NET 8, ASP.NET Core, SignalR, System.Threading.Channels |
+| Database | PostgreSQL (Neon in production) via Npgsql binary COPY |
+| Frontend | React 19, TypeScript, Vite, Tailwind CSS, uPlot, write-excel-file, Lucide |
+| Hosting | Render (API, Docker), Vercel (dashboard), Neon (database) |
+| CI | GitHub Actions |
 
 ## License
 
-This project is licensed under the MIT License.
+MIT.

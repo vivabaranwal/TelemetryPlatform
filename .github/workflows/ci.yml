@@ -24,7 +24,7 @@ jobs:
       - run: dotnet build TelemetryPlatform.sln -c Release --no-restore
       - run: dotnet test TelemetryPlatform.sln -c Release --no-build --verbosity normal
       - name: Vulnerable packages
-        run: dotnet list TelemetryPlatform.sln package --vulnerable --include-transitive
+        run: dotnet list package --vulnerable --include-transitive
 
   dashboard:
     name: Dashboard lint and build
