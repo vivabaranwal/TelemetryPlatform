@@ -28,7 +28,7 @@ internal sealed record SimPacket(
 ///   All sensors      : configurable random spike injection for anomaly testing
 ///
 /// Usage:
-///   dotnet run --project tools/SensorSimulator -- --sensors 10 --hz 100 --url ws://localhost:5000/hubs/telemetry
+///   dotnet run --project tools/SensorSimulator -- --sensors 10 --hz 100 --url ws://localhost:8080/hubs/telemetry
 ///   dotnet run --project tools/SensorSimulator -- --sensors 3 --hz 50 --spike-probability 0.005
 /// </summary>
 internal static class Program
@@ -55,7 +55,7 @@ internal static class Program
         var urlOpt = new Option<string>(
             name: "--url",
             description: "WebSocket URL of the TelemetryHub",
-            getDefaultValue: () => "ws://localhost:5000/hubs/telemetry");
+            getDefaultValue: () => "ws://localhost:8080/hubs/telemetry");
 
         var spikeOpt = new Option<double>(
             name: "--spike-probability",
