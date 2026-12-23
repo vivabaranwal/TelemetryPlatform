@@ -123,9 +123,16 @@ public sealed class AnomalyDetectionService : IAnomalyDetector
             return null; // Common path — no anomaly
         }
 
-        _logger.LogWarning(
-            "ANOMALY [{Severity}] Sensor={SensorId} Value={Value:F2} ZScore={ZScore:F2} Reason={Reason}",
-            severity, point.SensorId, point.Value, zScore, reason);
+        // Anomalies are frequent (warnings fire on ~5% of noisy points) and are shown on the
+        // dashboard, so they are logged at Debug/Information only; synchronous console logging
+        // at this rate would cost more CPU than the detection itself.
+        if (_logger.IsEnabled(severity >= AlertSeverity.High ? LogLevel.Information : LogLevel.Debug))
+        {
+            _logger.Log(
+                severity >= AlertSeverity.High ? LogLevel.Information : LogLevel.Debug,
+                "ANOMALY [{Severity}] Sensor={SensorId} Value={Value:F2} ZScore={ZScore:F2} Reason={Reason}",
+                severity, point.SensorId, point.Value, zScore, reason);
+        }
 
         return new AnomalyResult(point, zScore, mean, stdDev, reason, severity);
     }

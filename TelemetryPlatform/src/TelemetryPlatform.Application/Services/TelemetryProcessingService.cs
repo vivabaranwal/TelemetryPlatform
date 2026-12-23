@@ -3,6 +3,7 @@ using TelemetryPlatform.Application.Interfaces;
 using TelemetryPlatform.Domain.Interfaces;
 using TelemetryPlatform.Domain.ValueObjects;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
 
 namespace TelemetryPlatform.Application.Services;
 
@@ -22,14 +23,17 @@ public sealed class TelemetryProcessingService
     private readonly IAnomalyDetector _anomalyDetector;
     private readonly IAlertBroadcaster _alertBroadcaster;
     private readonly ILogger<TelemetryProcessingService> _logger;
+    private readonly double _absoluteThreshold;
 
     public TelemetryProcessingService(
         IAnomalyDetector anomalyDetector,
         IAlertBroadcaster alertBroadcaster,
+        IOptions<AnomalyDetectionOptions> options,
         ILogger<TelemetryProcessingService> logger)
     {
         _anomalyDetector = anomalyDetector;
         _alertBroadcaster = alertBroadcaster;
+        _absoluteThreshold = options.Value.AbsoluteThreshold;
         _logger = logger;
     }
 
@@ -59,7 +63,7 @@ public sealed class TelemetryProcessingService
             ZScore = anomaly.Value.ZScore,
             WindowMean = anomaly.Value.WindowMean,
             WindowStdDev = anomaly.Value.WindowStdDev,
-            AbsoluteThreshold = 3500.0, // TODO: read from options in Phase 3
+            AbsoluteThreshold = _absoluteThreshold,
             Reason = anomaly.Value.Reason,
             Severity = anomaly.Value.Severity,
         };
@@ -68,7 +72,9 @@ public sealed class TelemetryProcessingService
         // interrupt the processing loop.
         try
         {
-            _ = _alertBroadcaster.BroadcastAlertAsync(alert, cancellationToken);
+            var task = _alertBroadcaster.BroadcastAlertAsync(alert, cancellationToken);
+            if (!task.IsCompletedSuccessfully)
+                _ = ObserveAsync(task, point.SensorId);
         }
         catch (Exception ex)
         {
@@ -78,5 +84,21 @@ public sealed class TelemetryProcessingService
         }
 
         return new ValueTask<AlertFrameDto?>(alert);
+    }
+
+    private async Task ObserveAsync(Task task, short sensorId)
+    {
+        try
+        {
+            await task.ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            // shutting down
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Alert broadcast failed for Sensor={SensorId}.", sensorId);
+        }
     }
 }
