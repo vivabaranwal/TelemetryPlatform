@@ -1,0 +1,23 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <LangVersion>12</LangVersion>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <AssemblyName>LoadTest</AssemblyName>
+    <RootNamespace>LoadTest</RootNamespace>
+  </PropertyGroup>
+
+  <!-- Uses the real pipeline (channel → worker → detection → SignalR broadcast) -->
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\TelemetryPlatform.Infrastructure\TelemetryPlatform.Infrastructure.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+  </ItemGroup>
+
+</Project>
