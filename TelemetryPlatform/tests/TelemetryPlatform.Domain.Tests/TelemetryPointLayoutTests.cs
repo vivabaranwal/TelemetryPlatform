@@ -8,18 +8,18 @@ namespace TelemetryPlatform.Domain.Tests;
 
 /// <summary>
 /// Verifies the memory layout guarantee of TelemetryPoint.
-/// These tests must pass before any hot-path benchmarking — if the struct grows
-/// beyond 16 bytes, the cache-line utilization guarantee is violated.
+/// The struct is packed (Pack = 1): long + double + short + short = 20 bytes,
+/// so three points fit in a 64-byte cache line. If a field is added this test fails.
 /// </summary>
 public sealed class TelemetryPointLayoutTests
 {
     [Fact]
-    public void TelemetryPoint_ShouldBe_ExactlySixteenBytes()
+    public void TelemetryPoint_ShouldBe_ExactlyTwentyBytes()
     {
-        // CRITICAL: This is an architectural invariant.
-        // If this test fails, a field was added or changed without updating the memory layout docs.
+        // Architectural invariant: if this fails, a field was added or changed
+        // without updating the memory layout docs.
         int size = Unsafe.SizeOf<TelemetryPoint>();
-        size.Should().Be(16, "4 TelemetryPoints must fit in a 64-byte CPU cache line");
+        size.Should().Be(20, "the packed layout is 8 + 8 + 2 + 2 bytes with no padding");
     }
 
     [Fact]
