@@ -195,27 +195,27 @@ export function StreamingChart({
     // them here is safe and allows the chart to re-init if they ever change.
     }, [title, accentColor, criticalThreshold, normalRange, unit]);
 
-    // This method is called via window event to avoid React renders
-    const pushData = (packet: TelemetryPacket) => {
-        if (!uPlotRef.current) return;
-
-        const [x, y] = dataRef.current;
-
-        x.push(packet.timestamp / 1000);
-        y.push(packet.value);
-
-        if (x.length > maxPoints) {
-            x.shift();
-            y.shift();
-        }
-
-        if (x.length > 1) {
-            uPlotRef.current.setData([x, y]);
-        }
-    };
-
-    // Listen to custom events dispatched by App.tsx
+    // Listen to custom events dispatched by App.tsx; updates the chart directly
+    // (no React state) so packets never cause a re-render.
     useEffect(() => {
+        const pushData = (packet: TelemetryPacket) => {
+            if (!uPlotRef.current) return;
+
+            const [x, y] = dataRef.current;
+
+            x.push(packet.timestamp / 1000);
+            y.push(packet.value);
+
+            if (x.length > maxPoints) {
+                x.shift();
+                y.shift();
+            }
+
+            if (x.length > 1) {
+                uPlotRef.current.setData([x, y]);
+            }
+        };
+
         const handleNewPacket = (e: CustomEvent<TelemetryPacket>) => {
             if (e.detail.sensorId === sensorId) {
                 pushData(e.detail);

@@ -1,9 +1,13 @@
 import { useEffect, useState, useRef } from 'react';
 import { signalRService } from './services/signalr';
+import type { ConnectionState } from './services/signalr';
 import { StreamingChart } from './components/StreamingChart';
 import { AlertFeed } from './components/AlertFeed';
 import { SimulationButton } from './components/SimulationButton';
-import { Activity, Radio } from 'lucide-react';
+import { ConnectionPill } from './components/ConnectionPill';
+import { WakeBanner } from './components/WakeBanner';
+import { MetricsHud } from './components/MetricsHud';
+import { Activity } from 'lucide-react';
 
 // Sensor configuration — includes per-sensor threshold values for chart overlays.
 // criticalThreshold matches the AnomalyDetectionService absolute threshold in the backend.
@@ -35,37 +39,28 @@ const SENSORS = [
 ];
 
 function App() {
-  const [connected, setConnected] = useState(false);
+  const [connection, setConnection] = useState<ConnectionState>(signalRService.getState());
   const [msgCount, setMsgCount] = useState(0);
   const msgCountRef = useRef(0);
 
   useEffect(() => {
-    // 1. Connect to backend
-    signalRService.connect().then(() => {
-      setConnected(true);
-    });
+    const offState = signalRService.onState(setConnection);
+    void signalRService.connect();
 
     // Sync ref to state every 100ms to avoid React render queue starvation
     const intervalId = setInterval(() => {
       setMsgCount(msgCountRef.current);
     }, 100);
 
-    // 2. Global listener for raw telemetry packets
+    // Global listener for raw telemetry packets. Charts receive them through a DOM
+    // event so packets never trigger React renders.
     const unsubscribe = signalRService.onTelemetry((packet) => {
-      // TEMPORARY LOGGING TO DEBUG REFRESH ISSUE
-      if (msgCountRef.current < 5) {
-        console.log('Packet received in App.tsx:', packet);
-      }
-      
       msgCountRef.current++;
-      
-      // We dispatch a DOM event so child StreamingCharts can receive it
-      // bypassing React's render cycle completely.
-      const event = new CustomEvent('telemetry-packet', { detail: packet });
-      window.dispatchEvent(event);
+      window.dispatchEvent(new CustomEvent('telemetry-packet', { detail: packet }));
     });
 
     return () => {
+      offState();
       unsubscribe();
       clearInterval(intervalId);
     };
@@ -79,41 +74,46 @@ function App() {
           Made by Viva Baranwal for HAL &copy; 2026
         </span>
       </footer>
+
       {/* Main Content Area */}
       <div className="flex-1 flex flex-col min-w-0">
-        
-        {/* Top HUD */}
-        <header className="h-14 border-b border-slate-800 bg-slate-900/50 backdrop-blur-md flex items-center justify-between px-6 shrink-0">
-          <div className="flex items-center gap-3">
-            <Activity className="text-cyan-500" size={20} />
-            <h1 className="font-mono text-sm uppercase tracking-widest text-slate-200">
-              HAL Aerospace Telemetry
-            </h1>
+        <WakeBanner state={connection} />
+
+        {/* Top bar */}
+        <header className="border-b border-slate-800 bg-slate-900/50 backdrop-blur-md px-6 py-3 shrink-0">
+          <div className="flex flex-wrap items-center justify-between gap-4">
+            <div className="flex items-center gap-3">
+              <Activity className="text-cyan-500" size={20} />
+              <h1 className="font-mono text-sm uppercase tracking-widest text-slate-200">
+                HAL Aerospace Telemetry
+              </h1>
+              <ConnectionPill state={connection} />
+            </div>
+
+            <div className="flex items-center gap-2">
+              <span className="text-xs font-mono text-slate-500 uppercase">Packets drawn</span>
+              <span className="font-mono text-sm text-cyan-400 tabular-nums">{msgCount.toLocaleString()}</span>
+            </div>
           </div>
-          
-          <div className="flex items-center gap-6">
-            <div className="flex items-center gap-2">
-              <span className="text-xs font-mono text-slate-500 uppercase">Packets Rx</span>
-              <span className="font-mono text-sm text-cyan-400">{msgCount.toLocaleString()}</span>
-            </div>
 
-            {/* ── Simulation control ──────────────────────────────────── */}
-            <SimulationButton />
+          <div className="mt-3 flex flex-wrap items-start gap-6">
+            <SimulationButton connection={connection} />
+            <p className="flex-1 min-w-[260px] text-xs text-slate-400 leading-relaxed">
+              <span className="text-slate-200 font-semibold">What you're looking at: </span>
+              press Start and ten simulated aircraft sensors stream 1,000 readings per second into a .NET 8
+              pipeline. Every reading is checked for anomalies (rolling z-score plus an absolute limit);
+              one in ten is drawn below for six of the sensors, alerts appear on the right, and the
+              triangle on each chart opens its warning history with Excel export.
+            </p>
+          </div>
 
-            <div className="flex items-center gap-2">
-              <span className="text-xs font-mono text-slate-500 uppercase">Status</span>
-              <div className={`flex items-center gap-1.5 px-2 py-1 rounded-sm text-xs font-mono ${
-                connected ? 'bg-cyan-950/50 text-cyan-400' : 'bg-slate-800 text-slate-400'
-              }`}>
-                <Radio size={14} className={connected ? 'animate-pulse' : ''} />
-                {connected ? 'LIVE' : 'CONNECTING...'}
-              </div>
-            </div>
+          <div className="mt-3 pt-3 border-t border-slate-800/70">
+            <MetricsHud />
           </div>
         </header>
 
         {/* Charts Grid */}
-        <main className="flex-1 p-6 overflow-y-auto">
+        <main className="flex-1 p-6 pb-10 overflow-y-auto">
           <div className="grid grid-cols-1 lg:grid-cols-2 xl:grid-cols-3 gap-6">
             {SENSORS.map(sensor => (
               <StreamingChart
@@ -132,7 +132,7 @@ function App() {
       </div>
 
       {/* Right Sidebar - Alert Feed */}
-      <aside className="w-80 shrink-0">
+      <aside className="w-80 shrink-0 hidden md:block">
         <AlertFeed />
       </aside>
     </div>

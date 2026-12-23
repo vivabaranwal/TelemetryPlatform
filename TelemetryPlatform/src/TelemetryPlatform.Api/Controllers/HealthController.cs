@@ -48,9 +48,12 @@ public sealed class HealthController : ControllerBase
             UtcNow = DateTimeOffset.UtcNow,
             UptimeSeconds = (long)(DateTimeOffset.UtcNow - StartedAt).TotalSeconds,
             Db = _persistence.State,
-            Message = _persistence.IsConfigured
-                ? null
-                : "No database configured: live charts and alerts work, nothing is stored.",
+            Message = _persistence.State switch
+            {
+                PersistenceStatus.NotConfigured => "No database configured: live charts and alerts work, nothing is stored.",
+                PersistenceStatus.Error => "Database is configured but not reachable right now: live data still works, storing is retried.",
+                _ => null,
+            },
             SimulationRunning = _simulation.IsRunning,
             ConnectedClients = _connections.Count,
             ChannelDepth = _channel.ApproximateCount,

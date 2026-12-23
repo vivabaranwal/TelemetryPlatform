@@ -1,145 +1,110 @@
 /**
  * SimulationButton.tsx
  *
- * Start / Stop simulation control for the HUD bar.
+ * Start / Stop control for the in-process simulation.
  *
- * State machine:
- *   STOPPED  → user clicks → LOADING → POST /api/simulation/start → RUNNING
- *   RUNNING  → user clicks → LOADING → POST /api/simulation/stop  → STOPPED
- *   LOADING  → button is disabled (prevents double-click)
- *
- * On mount the component calls GET /api/simulation/status to sync with
- * whatever state the backend is in (handles page refresh mid-session).
- *
- * Performance note (as required):
- *   Button state only changes on:
- *     - mount (one status GET)
- *     - user click (one POST)
- *   It is NEVER updated by incoming telemetry packets.
+ * State only changes on: mount (one status GET once live), a click (one POST),
+ * and the once-per-second metrics frame (which says whether a run is active, so
+ * an auto-stop on the server shows up here). Never on telemetry packets.
  */
 
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Play, Square, Loader2 } from 'lucide-react';
-
-// ── Types ─────────────────────────────────────────────────────────────────────
+import { api, ApiError } from '../services/api';
+import { signalRService } from '../services/signalr';
+import type { ConnectionState } from '../services/signalr';
 
 type SimState = 'stopped' | 'running' | 'loading';
 
-interface StatusResponse {
-    isRunning: boolean;
+function describeStop(reason: string | null, maxMinutes: number): string | null {
+    switch (reason) {
+        case 'max-duration': return `Stopped automatically after ${maxMinutes} minutes. Press Start to run again.`;
+        case 'no-dashboard': return 'Stopped automatically: no dashboard was open for 2 minutes.';
+        default: return null;
+    }
 }
 
-// ── Constants ─────────────────────────────────────────────────────────────────
-
-// Reads VITE_API_URL at build time (set in .env.production for Vercel).
-// Falls back to localhost for local development.
-const BASE_URL = (import.meta.env.VITE_API_URL ?? 'http://localhost:5000') + '/api/simulation';
-
-// ── Helper ────────────────────────────────────────────────────────────────────
-
-async function callApi(path: string, method: 'GET' | 'POST'): Promise<Response> {
-    return fetch(`${BASE_URL}${path}`, {
-        method,
-        headers: { 'Content-Type': 'application/json' },
-    });
-}
-
-// ── Component ─────────────────────────────────────────────────────────────────
-
-export function SimulationButton() {
+export function SimulationButton({ connection }: { connection: ConnectionState }) {
     const [simState, setSimState] = useState<SimState>('stopped');
+    const [message, setMessage] = useState<string | null>(null);
+    const [maxMinutes, setMaxMinutes] = useState(15);
+    const live = connection === 'live';
+    const simRef = useRef<SimState>(simState);
+    useEffect(() => { simRef.current = simState; }, [simState]);
 
-    // ── Sync with backend on mount ────────────────────────────────────────────
+    // Sync with the backend once connected (handles a refresh mid-run).
     useEffect(() => {
-        callApi('/status', 'GET')
-            .then(res => res.json())
-            .then((data: StatusResponse) => {
-                setSimState(data.isRunning ? 'running' : 'stopped');
+        if (!live) return;
+        api.simulationStatus()
+            .then((s) => {
+                setSimState(s.isRunning ? 'running' : 'stopped');
+                setMaxMinutes(s.maxMinutes || 15);
             })
-            .catch(() => {
-                // Backend may not be up yet — silently stay at 'stopped'
-            });
-    }, []);
+            .catch(() => { /* metrics frames will sync us */ });
+    }, [live]);
 
-    // ── Click handler ─────────────────────────────────────────────────────────
+    // Follow server-side auto-stops via the metrics frame.
+    useEffect(() => signalRService.onMetrics((frame) => {
+        const prev = simRef.current;
+        if (prev === 'loading') return;
+        const next: SimState = frame.simulationRunning ? 'running' : 'stopped';
+        if (prev === next) return;
+        if (prev === 'running') {
+            const why = describeStop(frame.simulationStopReason, maxMinutes);
+            if (why) setMessage(why);
+        }
+        setSimState(next);
+    }), [maxMinutes]);
+
     const handleClick = async () => {
-        if (simState === 'loading') return;   // guard against rapid clicks
-
-        const action = simState === 'stopped' ? '/start' : '/stop';
+        if (simState === 'loading' || !live) return;
+        const starting = simState === 'stopped';
         setSimState('loading');
+        setMessage(null);
 
         try {
-            const res = await callApi(action, 'POST');
-
-            if (res.ok) {
-                const data: StatusResponse = await res.json();
-                setSimState(data.isRunning ? 'running' : 'stopped');
-            } else if (res.status === 409) {
-                // Backend says already in desired state — re-sync
-                const status = await callApi('/status', 'GET');
-                const data: StatusResponse = await status.json();
-                setSimState(data.isRunning ? 'running' : 'stopped');
-            } else {
-                // Unexpected error — revert to previous state
-                setSimState(action === '/start' ? 'stopped' : 'running');
-                console.error(`Simulation ${action} returned HTTP ${res.status}`);
-            }
+            const s = starting ? await api.startSimulation() : await api.stopSimulation();
+            setSimState(s.isRunning ? 'running' : 'stopped');
+            if (s.maxMinutes) setMaxMinutes(s.maxMinutes);
         } catch (err) {
-            // Network error — revert
-            setSimState(action === '/start' ? 'stopped' : 'running');
-            console.error('Simulation API call failed:', err);
+            if (err instanceof ApiError && err.status === 409) {
+                // Already in that state (e.g. another viewer pressed it): re-sync.
+                const s = await api.simulationStatus().catch(() => null);
+                setSimState(s?.isRunning ? 'running' : 'stopped');
+                return;
+            }
+            setSimState(starting ? 'stopped' : 'running');
+            setMessage(err instanceof ApiError ? err.message : 'Something went wrong. Please try again.');
         }
     };
 
-    // ── Visual config per state ───────────────────────────────────────────────
     const config = {
-        stopped: {
-            label:    'Start Simulation',
-            icon:     <Play size={13} />,
-            bg:       '#16a34a',   // green-600
-            bgHover:  '#15803d',   // green-700
-            border:   '#15803d',
-            glow:     'rgba(22,163,74,0.3)',
-        },
-        running: {
-            label:    'Stop Simulation',
-            icon:     <Square size={13} />,
-            bg:       '#dc2626',   // red-600
-            bgHover:  '#b91c1c',   // red-700
-            border:   '#b91c1c',
-            glow:     'rgba(220,38,38,0.3)',
-        },
-        loading: {
-            label:    'Please wait…',
-            icon:     <Loader2 size={13} className="animate-spin" />,
-            bg:       '#374151',   // gray-700
-            bgHover:  '#374151',
-            border:   '#4b5563',
-            glow:     'transparent',
-        },
+        stopped: { label: 'Start simulation', icon: <Play size={16} />, className: 'bg-green-600 hover:bg-green-500 border-green-500 shadow-green-900/50' },
+        running: { label: 'Stop simulation', icon: <Square size={16} />, className: 'bg-red-600 hover:bg-red-500 border-red-500 shadow-red-900/50' },
+        loading: { label: 'Please wait…', icon: <Loader2 size={16} className="animate-spin" />, className: 'bg-slate-700 border-slate-600' },
     } as const;
 
-    const { label, icon, bg, border, glow } = config[simState];
+    const { label, icon, className } = config[simState];
+    const disabled = simState === 'loading' || !live;
 
     return (
-        <button
-            onClick={handleClick}
-            disabled={simState === 'loading'}
-            title={label}
-            aria-label={label}
-            className="flex items-center gap-1.5 px-3 py-1.5 rounded text-xs font-mono font-semibold transition-all duration-150 select-none"
-            style={{
-                background:    bg,
-                border:        `1px solid ${border}`,
-                color:         '#fff',
-                opacity:       simState === 'loading' ? 0.7 : 1,
-                cursor:        simState === 'loading' ? 'not-allowed' : 'pointer',
-                boxShadow:     `0 0 8px ${glow}`,
-                letterSpacing: '0.05em',
-            }}
-        >
-            {icon}
-            <span>{label}</span>
-        </button>
+        <div className="flex flex-col items-start gap-1">
+            <button
+                onClick={() => void handleClick()}
+                disabled={disabled}
+                aria-label={label}
+                title={live ? label : 'Waiting for the server…'}
+                className={`flex items-center gap-2 px-5 py-2.5 rounded-lg border text-sm font-mono font-bold text-white shadow-lg transition-colors select-none disabled:opacity-60 disabled:cursor-not-allowed ${className}`}
+            >
+                {icon}
+                <span>{label}</span>
+            </button>
+            {message && (
+                <p role="alert" className="text-xs font-mono text-amber-300 max-w-xs">{message}</p>
+            )}
+            {simState === 'running' && !message && (
+                <p className="text-[11px] font-mono text-slate-500">Stops by itself after {maxMinutes} min.</p>
+            )}
+        </div>
     );
 }
