@@ -1,20 +1,18 @@
 using Microsoft.AspNetCore.SignalR;
 using TelemetryPlatform.Application.DTOs;
 using TelemetryPlatform.Application.Interfaces;
-using TelemetryPlatform.Infrastructure.SignalR;
 
-namespace TelemetryPlatform.Api;
+namespace TelemetryPlatform.Infrastructure.SignalR;
 
 /// <summary>
-/// Thin adapter that implements <see cref="IAlertBroadcaster"/> using
-/// <see cref="IHubContext{TelemetryHub}"/>, allowing the Application-layer
-/// <see cref="TelemetryPlatform.Application.Services.TelemetryProcessingService"/>
-/// to broadcast alerts without directly referencing Infrastructure.SignalR.
-///
-/// Registered as Singleton in Program.cs — IHubContext is thread-safe.
+/// Implements <see cref="IAlertBroadcaster"/> with <see cref="IHubContext{TelemetryHub}"/>,
+/// so the Application layer can push alerts without referencing SignalR.
+/// Registered as a singleton; IHubContext is thread-safe.
 /// </summary>
-internal sealed class HubContextAlertBroadcaster : IAlertBroadcaster
+public sealed class HubContextAlertBroadcaster : IAlertBroadcaster
 {
+    public const string AlertMethod = "ReceiveAlert";
+
     private readonly IHubContext<TelemetryHub> _hubContext;
 
     public HubContextAlertBroadcaster(IHubContext<TelemetryHub> hubContext)
@@ -22,10 +20,8 @@ internal sealed class HubContextAlertBroadcaster : IAlertBroadcaster
         _hubContext = hubContext;
     }
 
-    public async Task BroadcastAlertAsync(AlertFrameDto alert, CancellationToken cancellationToken = default)
-    {
-        await _hubContext.Clients
+    public Task BroadcastAlertAsync(AlertFrameDto alert, CancellationToken cancellationToken = default) =>
+        _hubContext.Clients
             .Group(TelemetryHub.DashboardGroup)
-            .SendAsync("ReceiveAlert", alert, cancellationToken);
-    }
+            .SendAsync(AlertMethod, alert, cancellationToken);
 }

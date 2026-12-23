@@ -1,121 +1,126 @@
 using Microsoft.AspNetCore.SignalR;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
 using TelemetryPlatform.Application.DTOs;
-using TelemetryPlatform.Application.Interfaces;
 using TelemetryPlatform.Domain.Interfaces;
 using TelemetryPlatform.Domain.ValueObjects;
-using Microsoft.Extensions.Logging;
 
 namespace TelemetryPlatform.Infrastructure.SignalR;
 
 /// <summary>
-/// SignalR hub for real-time bidirectional telemetry communication.
+/// SignalR hub for real-time telemetry.
 ///
-/// INBOUND (simulator/hardware → server):
-///   Clients call <see cref="SendTelemetry"/> which performs a synchronous
-///   <see cref="ITelemetryChannel.TryWrite"/> and immediately returns.
-///   Zero awaits. Zero blocking. The packet is either queued or silently dropped.
+/// OUTBOUND (server → dashboard): the worker and broadcasters push "ReceiveTelemetry",
+/// "ReceiveAlert" and "ReceiveMetrics" through IHubContext. The hub itself exposes no
+/// broadcast methods, so a client cannot fake alerts for other viewers.
 ///
-/// OUTBOUND (server → dashboard):
-///   The <see cref="TelemetryProcessingWorker"/> calls <see cref="BroadcastTelemetryAsync"/>
-///   to push processed points, and <see cref="BroadcastAlertAsync"/> (via IAlertBroadcaster)
-///   to push anomaly alerts.
-///
-/// TODO (hardening pass): Add authentication/authorization attributes.
-/// TODO (hardening pass): Add connection rate limiting to prevent DoS from rogue simulators.
+/// INBOUND (simulator → server): <see cref="SendTelemetry"/> is disabled unless
+/// Ingestion:AllowHubIngest is true. When enabled, packets are validated and
+/// rate limited per connection.
 /// </summary>
-public sealed class TelemetryHub : Hub, IAlertBroadcaster
+public sealed class TelemetryHub : Hub
 {
+    private const string RateWindowKey = "ingest-window";
+
     private readonly ITelemetryChannel _channel;
+    private readonly ConnectionTracker _connections;
+    private readonly HubIngestionOptions _ingestion;
     private readonly ILogger<TelemetryHub> _logger;
 
     // Hub group name for all connected dashboard clients
     public const string DashboardGroup = "dashboard";
 
-    public TelemetryHub(ITelemetryChannel channel, ILogger<TelemetryHub> logger)
+    public TelemetryHub(
+        ITelemetryChannel channel,
+        ConnectionTracker connections,
+        IOptions<HubIngestionOptions> ingestion,
+        ILogger<TelemetryHub> logger)
     {
         _channel = channel;
+        _connections = connections;
+        _ingestion = ingestion.Value;
         _logger = logger;
     }
 
     /// <summary>
-    /// Called by the sensor simulator / hardware adapter to ingest a telemetry packet.
-    ///
-    /// CRITICAL: This method is synchronous — no async, no await.
-    ///   TryWrite is a non-blocking lock-free operation.
-    ///   If the channel is full, the packet is silently dropped (logged at Debug level).
-    ///   The SignalR network thread returns immediately in all cases.
+    /// Ingest one packet from an external simulator. Synchronous and non-blocking:
+    /// the packet is queued or dropped (channel full).
     /// </summary>
     public void SendTelemetry(TelemetryPacketDto packet)
     {
+        if (!_ingestion.AllowHubIngest)
+            throw new HubException("Telemetry ingestion over the hub is disabled on this server.");
+
+        if (packet is null)
+            throw new HubException("Packet is required.");
+
+        if (packet.SensorId < 0 || packet.SensorId > _ingestion.MaxSensorId)
+            throw new HubException($"SensorId must be between 0 and {_ingestion.MaxSensorId}.");
+
+        if (!double.IsFinite(packet.Value) || Math.Abs(packet.Value) > 1e9)
+            throw new HubException("Value must be a finite number with magnitude up to 1e9.");
+
+        if (packet.Label is { Length: > 64 })
+            throw new HubException("Label must be at most 64 characters.");
+
+        if (!TryConsumeRate())
+            throw new HubException("Too many packets on this connection; slow down.");
+
         var point = new TelemetryPoint(
-            timestamp: packet.Timestamp,
+            timestamp: packet.Timestamp > 0 ? packet.Timestamp : DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
             sensorId: packet.SensorId,
             value: packet.Value,
             flags: packet.Flags);
 
-        bool written = _channel.TryWrite(point);
-
-        if (!written)
+        if (!_channel.TryWrite(point))
         {
-            _logger.LogDebug(
-                "Channel full — dropped packet from Sensor={SensorId} at T={Timestamp}",
-                packet.SensorId, packet.Timestamp);
+            _logger.LogDebug("Channel full — dropped packet from Sensor={SensorId}", packet.SensorId);
         }
     }
 
-    /// <summary>
-    /// Push a processed telemetry point to all dashboard clients.
-    /// Called by <see cref="TelemetryProcessingWorker"/> on the reader thread.
-    ///
-    /// Only called for points that pass a configurable sampling rate
-    /// (e.g., every 10th point) to prevent WebSocket saturation at 1000 pps.
-    /// </summary>
-    public async Task BroadcastTelemetryAsync(
-        TelemetryPacketDto packet,
-        CancellationToken cancellationToken = default)
+    private bool TryConsumeRate()
     {
-        await Clients.Group(DashboardGroup)
-            .SendAsync("ReceiveTelemetry", packet, cancellationToken);
+        long second = Environment.TickCount64 / 1000;
+        var items = Context.Items;
+        if (items.TryGetValue(RateWindowKey, out var raw) && raw is RateWindow w && w.Second == second)
+        {
+            if (w.Count >= _ingestion.MaxPacketsPerSecondPerConnection) return false;
+            w.Count++;
+            return true;
+        }
+
+        items[RateWindowKey] = new RateWindow { Second = second, Count = 1 };
+        return true;
     }
 
-    /// <inheritdoc cref="IAlertBroadcaster.BroadcastAlertAsync"/>
-    public async Task BroadcastAlertAsync(
-        AlertFrameDto alert,
-        CancellationToken cancellationToken = default)
+    private sealed class RateWindow
     {
-        _logger.LogWarning(
-            "Broadcasting alert to dashboard: Sensor={SensorId} Severity={Severity} Reason={Reason}",
-            alert.SensorId, alert.Severity, alert.Reason);
-
-        await Clients.Group(DashboardGroup)
-            .SendAsync("ReceiveAlert", alert, cancellationToken);
+        public long Second;
+        public int Count;
     }
 
     // ── Connection lifecycle ───────────────────────────────────────────────────
 
     public override async Task OnConnectedAsync()
     {
-        string connectionId = Context.ConnectionId;
-        _logger.LogInformation("Client connected: {ConnectionId}", connectionId);
+        _connections.Connected();
+        _logger.LogInformation("Client connected: {ConnectionId} (open: {Count})", Context.ConnectionId, _connections.Count);
 
-        // Auto-join all connections to the dashboard broadcast group.
-        // Phase hardening: differentiate simulator connections from dashboard connections
-        // using claims/query-string and only add dashboard clients to this group.
-        await Groups.AddToGroupAsync(connectionId, DashboardGroup);
+        await Groups.AddToGroupAsync(Context.ConnectionId, DashboardGroup);
         await base.OnConnectedAsync();
     }
 
     public override async Task OnDisconnectedAsync(Exception? exception)
     {
+        _connections.Disconnected();
         if (exception is not null)
         {
-            _logger.LogWarning(exception,
-                "Client disconnected with error: {ConnectionId}", Context.ConnectionId);
+            _logger.LogInformation("Client disconnected with error: {ConnectionId} ({Error})",
+                Context.ConnectionId, exception.GetType().Name);
         }
         else
         {
-            _logger.LogInformation(
-                "Client disconnected: {ConnectionId}", Context.ConnectionId);
+            _logger.LogInformation("Client disconnected: {ConnectionId}", Context.ConnectionId);
         }
 
         await base.OnDisconnectedAsync(exception);
