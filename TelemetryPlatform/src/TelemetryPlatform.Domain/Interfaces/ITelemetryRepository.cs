@@ -5,7 +5,7 @@ namespace TelemetryPlatform.Domain.Interfaces;
 /// <summary>
 /// Abstraction over the persistence backend for bulk telemetry writes.
 ///
-/// Implementations (Postgres COPY, Redis TimeSeries) live in Infrastructure.
+/// The implementation (PostgreSQL binary COPY) lives in Infrastructure.
 /// Application-layer services depend only on this interface, keeping them
 /// infrastructure-agnostic and unit-testable with a mock.
 /// </summary>
