@@ -97,13 +97,14 @@ public sealed class MetricsBroadcaster : BackgroundService
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         using var timer = new PeriodicTimer(TimeSpan.FromSeconds(1));
-        BuildFrame(); // establish the baseline
+        TryBuildFrame(); // establish the baseline
         try
         {
             while (await timer.WaitForNextTickAsync(stoppingToken))
             {
-                var frame = BuildFrame();
-                if (_connections.Count == 0) continue;
+                // A metrics failure must never take the host down.
+                var frame = TryBuildFrame();
+                if (frame is null || _connections.Count == 0) continue;
 
                 try
                 {
@@ -119,6 +120,19 @@ public sealed class MetricsBroadcaster : BackgroundService
         catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
         {
             // shutdown
+        }
+    }
+
+    private MetricsFrameDto? TryBuildFrame()
+    {
+        try
+        {
+            return BuildFrame();
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Failed to build metrics frame.");
+            return null;
         }
     }
 }
