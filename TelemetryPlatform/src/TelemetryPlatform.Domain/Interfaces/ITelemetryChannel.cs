@@ -31,6 +31,13 @@ public interface ITelemetryChannel
     bool TryRead(out TelemetryPoint point);
 
     /// <summary>
+    /// Non-blocking read that also returns when the point was enqueued, as a
+    /// <see cref="System.Diagnostics.Stopwatch.GetTimestamp"/> value.
+    /// Used to measure enqueue-to-broadcast latency.
+    /// </summary>
+    bool TryRead(out TelemetryPoint point, out long enqueuedTimestamp);
+
+    /// <summary>
     /// Approximate number of unconsumed items currently waiting in the channel.
     /// Used for metrics/logging — not guaranteed to be exact.
     /// </summary>

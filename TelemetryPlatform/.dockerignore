@@ -1,0 +1,13 @@
+**/bin/
+**/obj/
+**/logs/
+**/*.user
+**/.vs/
+**/.vscode/
+**/.idea/
+**/.env
+**/.env.*
+**/appsettings.Development*.json
+**/secrets.json
+tests/
+tools/

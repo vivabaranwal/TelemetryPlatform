@@ -1,21 +1,35 @@
+# syntax=docker/dockerfile:1
+# Build context: this folder (TelemetryPlatform/). Render: Root Directory = TelemetryPlatform.
+
 # ── Build stage ───────────────────────────────────────────────────────────────
 FROM mcr.microsoft.com/dotnet/sdk:8.0 AS build
-WORKDIR /app
+WORKDIR /src
 
-# Copy the full TelemetryPlatform subtree (this Dockerfile lives at its root)
-COPY . .
+# Restore first (cached until a project file changes)
+COPY src/TelemetryPlatform.Domain/TelemetryPlatform.Domain.csproj src/TelemetryPlatform.Domain/
+COPY src/TelemetryPlatform.Application/TelemetryPlatform.Application.csproj src/TelemetryPlatform.Application/
+COPY src/TelemetryPlatform.Infrastructure/TelemetryPlatform.Infrastructure.csproj src/TelemetryPlatform.Infrastructure/
+COPY src/TelemetryPlatform.Api/TelemetryPlatform.Api.csproj src/TelemetryPlatform.Api/
+RUN dotnet restore src/TelemetryPlatform.Api/TelemetryPlatform.Api.csproj
 
-# Publish the API in Release mode to /app/publish
+COPY src/ src/
 RUN dotnet publish src/TelemetryPlatform.Api/TelemetryPlatform.Api.csproj \
-    -c Release -o /app/publish
+    -c Release -o /app/publish --no-restore /p:UseAppHost=false
 
 # ── Runtime stage ─────────────────────────────────────────────────────────────
 FROM mcr.microsoft.com/dotnet/aspnet:8.0
 WORKDIR /app
 
+# Production defaults; Render injects PORT and the app listens on it (8080 if unset).
+# Workstation GC keeps memory low on a 512 MB free instance.
+ENV ASPNETCORE_ENVIRONMENT=Production \
+    DOTNET_gcServer=0 \
+    DOTNET_CLI_TELEMETRY_OPTOUT=1
+
 COPY --from=build /app/publish .
 
-# Railway injects PORT automatically; ASP.NET Core reads ASPNETCORE_URLS or PORT.
-EXPOSE 8080
+# Run as the non-root user that ships with the .NET 8 images
+USER $APP_UID
 
+EXPOSE 8080
 ENTRYPOINT ["dotnet", "TelemetryPlatform.Api.dll"]

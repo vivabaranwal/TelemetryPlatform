@@ -2,6 +2,8 @@ using System.Threading;
 using Microsoft.Extensions.Logging;
 using TelemetryPlatform.Domain.Interfaces;
 using TelemetryPlatform.Domain.ValueObjects;
+using TelemetryPlatform.Infrastructure.SignalR;
+using Microsoft.Extensions.Options;
 
 namespace TelemetryPlatform.Infrastructure.Simulation;
 
@@ -13,11 +15,15 @@ namespace TelemetryPlatform.Infrastructure.Simulation;
 /// Data enters the same Channel → TelemetryProcessingWorker → AnomalyDetection
 /// → SignalR broadcast pipeline that the external simulator uses, unchanged.
 ///
+/// Auto-stop: a watchdog ends a run after <see cref="SimulationOptions.MaxMinutes"/>,
+/// or after <see cref="SimulationOptions.IdleStopMinutes"/> with no connected dashboard,
+/// so a forgotten tab or a curl call cannot keep writing to the free database.
+///
 /// Thread-safety contract:
 ///   Start() and Stop() are NOT reentrant but are safe to call from any thread.
 ///   All mutable state is protected by _lock or Interlocked.
 /// </summary>
-public sealed class SimulationService
+public sealed class SimulationService : ISimulationService
 {
     // ── Sensor profile (mirrors SensorSimulator/Program.cs exactly) ──────────
 
@@ -63,15 +69,12 @@ public sealed class SimulationService
             SpikeRange:  200.0),
     };
 
-    // ── Configuration ─────────────────────────────────────────────────────────
-
-    private const int    SensorCount       = 10;
-    private const int    Hz                = 100;
-    private const double SpikeProbability  = 0.003;
-
     // ── State ─────────────────────────────────────────────────────────────────
 
     private readonly ITelemetryChannel _channel;
+    private readonly ConnectionTracker _connections;
+    private readonly SimulationOptions _options;
+    private readonly TimeProvider _time;
     private readonly ILogger<SimulationService> _logger;
 
     private readonly object _lock = new();
@@ -80,15 +83,27 @@ public sealed class SimulationService
     private Task?                    _simulationTask;
 
     private DateTimeOffset? _startedAt;
+    private string?         _lastStopReason;
     private long            _packetsSent;   // written via Interlocked
 
     // ── Constructor ───────────────────────────────────────────────────────────
 
-    public SimulationService(ITelemetryChannel channel, ILogger<SimulationService> logger)
+    public SimulationService(
+        ITelemetryChannel channel,
+        ConnectionTracker connections,
+        IOptions<SimulationOptions> options,
+        TimeProvider time,
+        ILogger<SimulationService> logger)
     {
-        _channel = channel;
-        _logger  = logger;
+        _channel     = channel;
+        _connections = connections;
+        _options     = options.Value;
+        _time        = time;
+        _logger      = logger;
     }
+
+    private int SensorCount => Math.Clamp(_options.SensorCount, 1, 100);
+    private int Hz          => Math.Clamp(_options.Hz, 1, 1000);
 
     // ── Public API ────────────────────────────────────────────────────────────
 
@@ -109,11 +124,14 @@ public sealed class SimulationService
     {
         lock (_lock)
         {
+            bool running = _simulationTask is { IsCompleted: false };
             return new SimulationStatus(
-                IsRunning:    _simulationTask is { IsCompleted: false },
-                StartedAt:    _startedAt,
-                PacketsSent:  Interlocked.Read(ref _packetsSent),
-                SensorsActive: SensorCount);
+                IsRunning:     running,
+                StartedAt:     _startedAt,
+                PacketsSent:   Interlocked.Read(ref _packetsSent),
+                SensorsActive: running ? SensorCount : 0,
+                StopReason:    running ? null : _lastStopReason,
+                MaxMinutes:    _options.MaxMinutes);
         }
     }
 
@@ -136,14 +154,20 @@ public sealed class SimulationService
 
             // Reset counters each fresh run
             Interlocked.Exchange(ref _packetsSent, 0);
-            _startedAt = DateTimeOffset.UtcNow;
+            _startedAt = _time.GetUtcNow();
+            _lastStopReason = null;
 
             _cts = new CancellationTokenSource();
-            _simulationTask = RunAllSensorsAsync(_cts.Token);
+            var guard = new SimulationGuard(
+                _startedAt.Value,
+                TimeSpan.FromMinutes(Math.Max(0.001, _options.MaxMinutes)),
+                TimeSpan.FromMinutes(Math.Max(0.001, _options.IdleStopMinutes)));
+
+            _simulationTask = RunAsync(guard, _cts);
 
             _logger.LogInformation(
-                "In-process simulation started: {Sensors} sensors × {Hz} Hz = {Pps:N0} pkt/s",
-                SensorCount, Hz, SensorCount * Hz);
+                "In-process simulation started: {Sensors} sensors × {Hz} Hz = {Pps:N0} pkt/s (auto-stop after {Max} min, or {Idle} min with no dashboard)",
+                SensorCount, Hz, SensorCount * Hz, _options.MaxMinutes, _options.IdleStopMinutes);
 
             return true;
         }
@@ -156,7 +180,9 @@ public sealed class SimulationService
     ///   <c>true</c> if stopped successfully;
     ///   <c>false</c> if not running (caller should return 409).
     /// </returns>
-    public async Task<bool> StopAsync()
+    public async Task<bool> StopAsync() => await StopCoreAsync("stopped").ConfigureAwait(false);
+
+    private async Task<bool> StopCoreAsync(string reason)
     {
         CancellationTokenSource? cts;
         Task?                    task;
@@ -171,10 +197,11 @@ public sealed class SimulationService
 
             cts  = _cts;
             task = _simulationTask;
+            _lastStopReason ??= reason;
         }
 
         // Signal cancellation outside the lock to avoid deadlock
-        cts?.Cancel();
+        try { cts?.Cancel(); } catch (ObjectDisposedException) { /* already stopping */ }
 
         try
         {
@@ -183,21 +210,58 @@ public sealed class SimulationService
         }
         catch (TimeoutException)
         {
-            _logger.LogWarning("Simulation task did not stop within 3 s — forcing disposal.");
+            _logger.LogWarning("Simulation task did not stop within 3 s.");
         }
         catch (OperationCanceledException) { /* expected */ }
 
+        return true;
+    }
+
+    // ── Watchdog ──────────────────────────────────────────────────────────────
+
+    private async Task RunAsync(SimulationGuard guard, CancellationTokenSource cts)
+    {
+        var ct = cts.Token;
+        var sensors = RunAllSensorsAsync(ct);
+        var watchdog = WatchAsync(guard, cts);
+
+        await sensors.ConfigureAwait(false);
+        try { cts.Cancel(); } catch (ObjectDisposedException) { }
+        await watchdog.ConfigureAwait(false);
+
         lock (_lock)
         {
-            _cts?.Dispose();
-            _cts = null;
+            _lastStopReason ??= "stopped";
+            if (ReferenceEquals(_cts, cts)) _cts = null;
         }
+        cts.Dispose();
 
         _logger.LogInformation(
-            "In-process simulation stopped. Total packets sent: {Count:N0}",
-            Interlocked.Read(ref _packetsSent));
+            "In-process simulation stopped ({Reason}). Total packets sent: {Count:N0}",
+            _lastStopReason, Interlocked.Read(ref _packetsSent));
+    }
 
-        return true;
+    private async Task WatchAsync(SimulationGuard guard, CancellationTokenSource cts)
+    {
+        var interval = TimeSpan.FromSeconds(Math.Max(0.05, _options.WatchdogIntervalSeconds));
+        try
+        {
+            using var timer = new PeriodicTimer(interval, _time);
+            while (await timer.WaitForNextTickAsync(cts.Token).ConfigureAwait(false))
+            {
+                string? reason = guard.Evaluate(_time.GetUtcNow(), _connections.Count);
+                if (reason is null) continue;
+
+                lock (_lock) _lastStopReason ??= reason;
+                _logger.LogInformation("Simulation auto-stop: {Reason}.", reason);
+                cts.Cancel();
+                return;
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // run ended
+        }
     }
 
     // ── Simulation loop ───────────────────────────────────────────────────────
@@ -234,7 +298,8 @@ public sealed class SimulationService
     private async Task RunSensorAsync(short sensorId, CancellationToken ct)
     {
         var rng          = new Random(sensorId * 31_337);   // deterministic seed per sensor
-        var intervalMs   = 1000.0 / Hz;
+        int  hz          = Hz;
+        var intervalMs   = 1000.0 / hz;
         var nextTickMs   = (double)Environment.TickCount64;
         var profile      = GetProfile(sensorId);
         var phaseOffset  = rng.NextDouble() * 2 * Math.PI;  // stagger waves
@@ -261,7 +326,7 @@ public sealed class SimulationService
 
             // ── Generate realistic sensor value ───────────────────────────────
 
-            double t       = packetIndex / (double)Hz;          // time in seconds
+            double t       = packetIndex / (double)hz;          // time in seconds
             double sine    = Math.Sin(2 * Math.PI * profile.WaveFreqHz * t + phaseOffset);
             double baseline = profile.Midpoint + sine * profile.Amplitude;
 
@@ -273,7 +338,7 @@ public sealed class SimulationService
 
             // Spike injection
             short flags = 0;
-            if (rng.NextDouble() < SpikeProbability)
+            if (rng.NextDouble() < _options.SpikeProbability)
             {
                 value = profile.SpikeValue + rng.NextDouble() * profile.SpikeRange;
                 flags = 0x01;
@@ -290,8 +355,11 @@ public sealed class SimulationService
 }
 
 /// <summary>Immutable snapshot returned by the status endpoint.</summary>
+/// <param name="StopReason">Why the last run ended: "stopped", "max-duration" or "no-dashboard".</param>
 public sealed record SimulationStatus(
-    bool           IsRunning,
+    bool            IsRunning,
     DateTimeOffset? StartedAt,
-    long           PacketsSent,
-    int            SensorsActive);
+    long            PacketsSent,
+    int             SensorsActive,
+    string?         StopReason = null,
+    double          MaxMinutes = 0);

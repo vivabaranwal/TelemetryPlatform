@@ -5,7 +5,7 @@ namespace TelemetryPlatform.Domain.Interfaces;
 /// <summary>
 /// Abstraction over the persistence backend for bulk telemetry writes.
 ///
-/// Implementations (Postgres COPY, Redis TimeSeries) live in Infrastructure.
+/// The implementation (PostgreSQL binary COPY) lives in Infrastructure.
 /// Application-layer services depend only on this interface, keeping them
 /// infrastructure-agnostic and unit-testable with a mock.
 /// </summary>
@@ -29,6 +29,18 @@ public interface ITelemetryRepository
     /// Returns the total count of persisted readings (used for health/diagnostic endpoints).
     /// </summary>
     Task<long> GetTotalCountAsync(CancellationToken cancellationToken);
+
+    /// <summary>
+    /// Creates the table and indexes if they do not exist yet. Safe to call repeatedly.
+    /// </summary>
+    Task EnsureSchemaAsync(CancellationToken cancellationToken);
+
+    /// <summary>
+    /// Deletes readings older than <paramref name="cutoffUnixMs"/> (Unix ms, exclusive).
+    /// Used by the retention job to keep the free database small.
+    /// </summary>
+    /// <returns>Number of rows deleted.</returns>
+    Task<int> DeleteOlderThanAsync(long cutoffUnixMs, CancellationToken cancellationToken);
 }
 
 /// <summary>

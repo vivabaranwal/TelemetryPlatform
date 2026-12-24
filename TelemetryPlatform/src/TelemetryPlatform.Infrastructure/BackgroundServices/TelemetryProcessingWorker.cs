@@ -3,10 +3,12 @@ using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using TelemetryPlatform.Application.DTOs;
+using TelemetryPlatform.Application.Metrics;
 using TelemetryPlatform.Application.Services;
 using TelemetryPlatform.Domain.Interfaces;
 using TelemetryPlatform.Domain.ValueObjects;
 using TelemetryPlatform.Infrastructure.Channels;
+using TelemetryPlatform.Infrastructure.Persistence;
 using TelemetryPlatform.Infrastructure.SignalR;
 
 namespace TelemetryPlatform.Infrastructure.BackgroundServices;
@@ -35,7 +37,8 @@ public sealed class WorkerOptions
 ///   2. <c>TryRead</c> in a tight inner loop — drain as many points as possible per wake.
 ///   3. Run anomaly detection (Application layer — no I/O).
 ///   4. Broadcast sampled points and alerts via SignalR (non-blocking fire-and-forget).
-///   5. Accumulate batch for DB flush (Phase 3: BulkCopyWriter).
+///   5. Hand one point in Persistence:SampleEvery to the persistence sink (BulkCopyWriter).
+///   6. Record enqueue-to-broadcast latency in <see cref="PipelineMetrics"/>.
 ///
 /// Cancellation:
 ///   All async calls receive the <see cref="CancellationToken"/> from the host.
@@ -50,7 +53,10 @@ public sealed class TelemetryProcessingWorker : BackgroundService
     private readonly TelemetryChannelSingleton _channelSingleton;
     private readonly WorkerOptions _options;
     private readonly ILogger<TelemetryProcessingWorker> _logger;
-    private readonly Persistence.BulkCopyWriter _batchWriter;
+    private readonly ITelemetrySink _sink;
+    private readonly PersistenceSampler _sampler;
+    private readonly PipelineMetrics _metrics;
+    private readonly PerSensorSampler _broadcastSampler;
 
     // Rolling metrics (not thread-shared — only touched by this background thread)
     private long _processedCount;
@@ -61,7 +67,9 @@ public sealed class TelemetryProcessingWorker : BackgroundService
         TelemetryProcessingService processingService,
         IHubContext<TelemetryHub> hubContext,
         TelemetryChannelSingleton channelSingleton, // for drop metrics
-        Persistence.BulkCopyWriter batchWriter,
+        ITelemetrySink sink,
+        PersistenceSampler sampler,
+        PipelineMetrics metrics,
         IOptions<WorkerOptions> options,
         ILogger<TelemetryProcessingWorker> logger)
     {
@@ -69,8 +77,11 @@ public sealed class TelemetryProcessingWorker : BackgroundService
         _processingService = processingService;
         _hubContext = hubContext;
         _channelSingleton = channelSingleton;
-        _batchWriter = batchWriter;
+        _sink = sink;
+        _sampler = sampler;
+        _metrics = metrics;
         _options = options.Value;
+        _broadcastSampler = new PerSensorSampler(_options.BroadcastSampleRate);
         _logger = logger;
     }
 
@@ -84,9 +95,10 @@ public sealed class TelemetryProcessingWorker : BackgroundService
             while (await _channel.WaitToReadAsync(stoppingToken))
             {
                 // Inner tight loop — drain everything available without re-awaiting
-                while (_channel.TryRead(out TelemetryPoint point))
+                while (_channel.TryRead(out TelemetryPoint point, out long enqueuedAt))
                 {
                     await ProcessPointAsync(point, stoppingToken);
+                    _metrics.RecordProcessed(enqueuedAt);
                 }
 
                 MaybeLogMetrics();
@@ -115,8 +127,9 @@ public sealed class TelemetryProcessingWorker : BackgroundService
         // 1. Run anomaly detection + alert broadcast (handled by processing service)
         AlertFrameDto? alert = await _processingService.ProcessAsync(point, ct);
 
-        // 2. Broadcast sampled points to dashboard (randomized to prevent harmonic resonance with sequential ingestion)
-        if (Random.Shared.Next(1, _options.BroadcastSampleRate + 1) == 1)
+        // 2. Broadcast every Nth point of each sensor to dashboards (1 000 pps / 10 = 100 msgs/s).
+        //    Counted per sensor so every chart gets an even share.
+        if (_broadcastSampler.ShouldTake(point.SensorId))
         {
             var dto = new TelemetryPacketDto
             {
@@ -126,14 +139,15 @@ public sealed class TelemetryProcessingWorker : BackgroundService
                 Flags = point.Flags,
             };
 
-            // Fire-and-forget — do not await; use _ to suppress CS4014
+            // Fire-and-forget: a slow client must not stall the pipeline.
             _ = _hubContext.Clients
                 .Group(TelemetryHub.DashboardGroup)
                 .SendAsync("ReceiveTelemetry", dto, ct);
         }
 
-        // 3. Phase 3: Batch persist via BulkCopyWriter
-        _batchWriter.Enqueue(point);
+        // 3. Persist a sample (one in Persistence:SampleEvery). Detection above saw every point.
+        if (_sampler.ShouldPersist(point.SensorId))
+            _sink.Enqueue(point);
     }
 
     private void MaybeLogMetrics()

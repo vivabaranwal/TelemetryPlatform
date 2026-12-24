@@ -1,7 +1,7 @@
 const signalR = require("@microsoft/signalr");
 
 const connection = new signalR.HubConnectionBuilder()
-    .withUrl("http://localhost:5000/hubs/telemetry")
+    .withUrl("http://localhost:8080/hubs/telemetry")
     .build();
 
 connection.start().then(() => {

@@ -1,0 +1,28 @@
+# Render Blueprint for the API (free plan). The dashboard is on Vercel; the database is Neon.
+# Secrets are marked sync: false, so Render asks for them when the Blueprint is applied.
+services:
+  - type: web
+    name: telemetry-api
+    runtime: docker
+    plan: free
+    rootDir: TelemetryPlatform
+    # dockerfilePath and dockerContext default to ./Dockerfile and . inside rootDir.
+    healthCheckPath: /health
+    envVars:
+      # Neon connection string (postgres:// URL or Npgsql key=value form)
+      - key: ConnectionStrings__TelemetryDb
+        sync: false
+      # Production dashboard origin, e.g. https://telemetry-dashboard.vercel.app
+      - key: AllowedOrigins__Frontend
+        sync: false
+      - key: ASPNETCORE_ENVIRONMENT
+        value: Production
+      # Use X-Forwarded-For/Proto from Render's proxy (real client IP for rate limits)
+      - key: ASPNETCORE_FORWARDEDHEADERS_ENABLED
+        value: "true"
+      # Vercel preview deployments allowed by CORS:
+      # https://<project>-<hash>-<team>.vercel.app
+      - key: Cors__VercelProjectName
+        value: telemetry-dashboard
+      - key: Cors__VercelTeamSlug
+        value: vivabaranwals-projects

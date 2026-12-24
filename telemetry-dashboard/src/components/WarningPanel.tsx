@@ -7,7 +7,7 @@
  *  - Reads warnings on-demand from warningStore (pull, not push).
  *  - No useState that fires on every packet.
  *  - useEffect dependencies are filter states / isOpen — NOT packet counters.
- *  - Excel export (SheetJS) only runs on explicit user click.
+ *  - Excel export (write-excel-file) only runs on explicit user click.
  *
  * Props:
  *   sensorId    – numeric sensor ID
@@ -18,9 +18,11 @@
 
 import { useEffect, useMemo, useState } from 'react';
 import { X, Download, AlertTriangle } from 'lucide-react';
-import * as XLSX from 'xlsx';
+import writeXlsxFile from 'write-excel-file/browser';
+import type { Row } from 'write-excel-file/browser';
 import { getWarnings } from '../services/warningStore';
 import type { AlertFrame } from '../services/warningStore';
+import { isSevere, severityName } from '../services/severity';
 
 // ── Types & constants ────────────────────────────────────────────────────────
 
@@ -28,6 +30,7 @@ type Duration = '1min' | '5min' | '15min' | 'all';
 
 interface SeverityFilter {
     warning: boolean;
+    /** High and Critical alerts */
     critical: boolean;
 }
 
@@ -72,21 +75,16 @@ function formatTimestamp(ts: number): string {
 }
 
 /**
- * Derives a human-readable "Threshold Breached" string from the
- * AlertFrame.message field emitted by AnomalyDetectionService.
- *
- * Backend message examples:
+ * Derives a short "Threshold Breached" string from AlertFrame.reason, as emitted by
+ * AnomalyDetectionService, e.g.
  *   "Z-score 2.34 >= warning threshold 2.00"
  *   "Z-score 3.13 >= 3.00 (value=1143.58, mean=1207.78, σ=20.50)"
  *   "Value 3710.90 > absolute threshold 3500.00 AND Z-score 3.86 >= 3.00 (...)"
- *
- * NOTE: alert.message may be undefined/null for some backend severity levels.
  */
 function getThresholdBreached(alert: AlertFrame): string {
-    const msg = alert.message ?? '';
+    const msg = alert.reason ?? '';
     if (!msg) {
-        // Fallback when message is absent — derive from severity
-        return alert.severity === 2 ? 'Abs > 3500 & Z ≥ 3.0' : 'Z-Score ≥ 2.0';
+        return isSevere(alert.severity) ? 'Abs > 3500 & Z ≥ 3.0' : 'Z-Score ≥ 2.0';
     }
 
     if (msg.includes('absolute threshold')) {
@@ -157,7 +155,7 @@ export function WarningPanel({ sensorId, sensorTitle, isOpen, onClose }: Warning
         return snapshot
             .filter(w => (now - w.timestamp) <= cutoffMs)
             .filter(w => {
-                if (w.severity === 2) return severityFilter.critical;
+                if (isSevere(w.severity)) return severityFilter.critical;
                 if (w.severity === 1) return severityFilter.warning;
                 return false;
             })
@@ -166,55 +164,60 @@ export function WarningPanel({ sensorId, sensorTitle, isOpen, onClose }: Warning
 
     // ── Excel export ──────────────────────────────────────────────────────────
 
-    function handleExport() {
+    async function handleExport() {
         const unit = getSensorUnit(sensorId);
         const durationLabel = DURATION_OPTIONS.find(d => d.value === duration)?.label ?? 'All time';
+        const bold = (value: string) => ({ value, fontWeight: 'bold' as const });
 
         // ── Sheet 1: Warnings table ───────────────────────────────────────────
-        const warningRows = filteredRows.map(w => ({
-            'Timestamp':          formatTimestamp(w.timestamp),
-            'Value':              formatValue(w.value, sensorId),
-            'Z-Score':            w.zScore.toFixed(2),
-            'Severity':           w.severity === 2 ? 'CRITICAL' : 'WARNING',
-            'Threshold Breached': getThresholdBreached(w),
-        }));
-
-        const wsWarnings = XLSX.utils.json_to_sheet(
-            warningRows.length > 0 ? warningRows : [{ 'Timestamp': 'No data', 'Value': '', 'Z-Score': '', 'Severity': '', 'Threshold Breached': '' }]
-        );
+        const header: Row = ['Timestamp', 'Value', 'Z-Score', 'Severity', 'Threshold Breached'].map(bold);
+        const warningRows: Row[] = filteredRows.length > 0
+            ? filteredRows.map(w => [
+                formatTimestamp(w.timestamp),
+                formatValue(w.value, sensorId),
+                Number(w.zScore.toFixed(2)),
+                severityName(w.severity),
+                getThresholdBreached(w),
+            ])
+            : [['No data', '', '', '', '']];
 
         // ── Sheet 2: Summary ──────────────────────────────────────────────────
-        const criticalCount = filteredRows.filter(w => w.severity === 2).length;
-        const warningCount  = filteredRows.filter(w => w.severity === 1).length;
-        const values        = filteredRows.map(w => w.value);
-        const avgZScore     = filteredRows.length > 0
+        const severeCount  = filteredRows.filter(w => isSevere(w.severity)).length;
+        const warningCount = filteredRows.filter(w => !isSevere(w.severity)).length;
+        const values       = filteredRows.map(w => w.value);
+        const avgZScore    = filteredRows.length > 0
             ? filteredRows.reduce((sum, w) => sum + w.zScore, 0) / filteredRows.length
             : 0;
 
-        const minVal = values.length > 0 ? `${Math.min(...values).toLocaleString('en-US', { maximumFractionDigits: 2 })} ${unit}` : '-';
-        const maxVal = values.length > 0 ? `${Math.max(...values).toLocaleString('en-US', { maximumFractionDigits: 2 })} ${unit}` : '-';
+        const fmt = (v: number) => `${v.toLocaleString('en-US', { maximumFractionDigits: 2 })} ${unit}`;
+        const minVal = values.length > 0 ? fmt(Math.min(...values)) : '-';
+        const maxVal = values.length > 0 ? fmt(Math.max(...values)) : '-';
 
-        const summaryRows = [
-            { 'Field': 'Sensor Name',    'Value': sensorTitle },
-            { 'Field': 'Sensor ID',      'Value': sensorId },
-            { 'Field': 'Export Time',    'Value': new Date().toLocaleString('en-US', { hour12: false }) },
-            { 'Field': 'Duration Filter','Value': durationLabel },
-            { 'Field': 'Total Warnings', 'Value': filteredRows.length },
-            { 'Field': 'Critical Count', 'Value': criticalCount },
-            { 'Field': 'Warning Count',  'Value': warningCount },
-            { 'Field': 'Min Value',      'Value': minVal },
-            { 'Field': 'Max Value',      'Value': maxVal },
-            { 'Field': 'Avg Z-Score',    'Value': avgZScore.toFixed(2) },
+        const summaryRows: Row[] = [
+            [bold('Field'), bold('Value')],
+            ['Sensor Name',           sensorTitle],
+            ['Sensor ID',             sensorId],
+            ['Export Time',           new Date().toLocaleString('en-US', { hour12: false })],
+            ['Duration Filter',       durationLabel],
+            ['Total Warnings',        filteredRows.length],
+            ['High / Critical Count', severeCount],
+            ['Warning Count',         warningCount],
+            ['Min Value',             minVal],
+            ['Max Value',             maxVal],
+            ['Avg Z-Score',           Number(avgZScore.toFixed(2))],
         ];
-        const wsSummary = XLSX.utils.json_to_sheet(summaryRows);
 
-        // ── Write workbook ────────────────────────────────────────────────────
-        const wb = XLSX.utils.book_new();
-        XLSX.utils.book_append_sheet(wb, wsWarnings, 'Warnings');
-        XLSX.utils.book_append_sheet(wb, wsSummary,  'Summary');
-
+        // ── Write workbook (in the browser, no worker so the CSP stays strict) ─
         const filename = `${slugify(sensorTitle)}_warnings_${fileDateStamp()}.xlsx`;
-        XLSX.writeFile(wb, filename);
+        try {
+            await writeXlsxFile([
+                { sheet: 'Warnings', data: [header, ...warningRows], columns: [{ width: 16 }, { width: 16 }, { width: 10 }, { width: 12 }, { width: 22 }] },
+                { sheet: 'Summary', data: summaryRows, columns: [{ width: 22 }, { width: 28 }] },
+            ], { worker: false }).toFile(filename);
+        } catch (err) {
+            console.error('Excel export failed', err);
+            alert('Excel export failed. Please try again.');
+        }
     }
 
     // ── Severity toggle helper ────────────────────────────────────────────────
@@ -271,7 +274,7 @@ export function WarningPanel({ sensorId, sensorTitle, isOpen, onClose }: Warning
                     <div className="flex items-center gap-2">
                         {/* Export button */}
                         <button
-                            onClick={handleExport}
+                            onClick={() => void handleExport()}
                             disabled={filteredRows.length === 0}
                             title="Export visible rows as Excel"
                             className="flex items-center gap-1.5 px-3 py-1.5 rounded text-xs font-mono font-semibold transition-all"
@@ -371,7 +374,7 @@ export function WarningPanel({ sensorId, sensorTitle, isOpen, onClose }: Warning
                                     background: severityFilter.critical ? '#ef4444' : '#475569',
                                 }}
                             />
-                            CRITICAL
+                            HIGH / CRITICAL
                         </button>
                     </div>
 
@@ -408,7 +411,7 @@ export function WarningPanel({ sensorId, sensorTitle, isOpen, onClose }: Warning
                             </thead>
                             <tbody>
                                 {filteredRows.map((w, idx) => {
-                                    const isCritical = w.severity === 2;
+                                    const isCritical = isSevere(w.severity);
                                     const rowBg = idx % 2 === 0 ? 'rgba(15,30,55,0.4)' : 'transparent';
 
                                     return (
@@ -445,7 +448,7 @@ export function WarningPanel({ sensorId, sensorTitle, isOpen, onClose }: Warning
                                                         color:      isCritical ? '#f87171' : '#fbbf24',
                                                     }}
                                                 >
-                                                    {isCritical ? 'CRITICAL' : 'WARNING'}
+                                                    {severityName(w.severity)}
                                                 </span>
                                             </td>
 

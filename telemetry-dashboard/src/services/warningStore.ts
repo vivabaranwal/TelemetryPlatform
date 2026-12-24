@@ -12,12 +12,10 @@
  *    update the badge — the only allowed periodic state update.
  *
  * CONSTRAINTS ENFORCED:
- *  - signalr.ts is NOT modified.
- *  - App.tsx telemetry listener is NOT touched.
  *  - No React imports anywhere in this file.
  */
 
-import { signalRService } from './signalr';
+import { signalRService, Severity } from './signalr';
 import type { AlertFrame } from './signalr';
 
 // ── Constants ────────────────────────────────────────────────────────────────
@@ -36,8 +34,8 @@ const store = new Map<number, AlertFrame[]>();
 // ── Subscription (runs once at module import time) ───────────────────────────
 
 signalRService.onAlert((alert: AlertFrame) => {
-    // Skip severity 0 (Normal) — we only track real warnings/criticals
-    if (alert.severity === 0) return;
+    // Skip severity 0 (None) — we only track real warnings / high / critical alerts
+    if (alert.severity === Severity.None) return;
 
     let list = store.get(alert.sensorId);
     if (!list) {

@@ -1,0 +1,48 @@
+name: CI
+
+on:
+  push:
+    branches: [main, deploy-ready]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  backend:
+    name: .NET build and test
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: TelemetryPlatform
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+      - run: dotnet restore TelemetryPlatform.sln
+      - run: dotnet build TelemetryPlatform.sln -c Release --no-restore
+      - run: dotnet test TelemetryPlatform.sln -c Release --no-build --verbosity normal
+      - name: Vulnerable packages
+        run: dotnet list package --vulnerable --include-transitive
+
+  dashboard:
+    name: Dashboard lint and build
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: telemetry-dashboard
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: telemetry-dashboard/package-lock.json
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run build
+        env:
+          VITE_API_URL: https://example.invalid
+      - name: Audit production dependencies
+        run: npm audit --omit=dev --audit-level=high

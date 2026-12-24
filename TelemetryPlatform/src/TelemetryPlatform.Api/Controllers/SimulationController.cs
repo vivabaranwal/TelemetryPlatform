@@ -1,4 +1,5 @@
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.RateLimiting;
 using TelemetryPlatform.Infrastructure.Simulation;
 
 namespace TelemetryPlatform.Api.Controllers;
@@ -11,17 +12,18 @@ namespace TelemetryPlatform.Api.Controllers;
 ///   POST /api/simulation/stop   — stop the simulation loop (awaits graceful completion)
 ///   GET  /api/simulation/status — returns running state + metrics
 ///
-/// CORS is handled globally by the "DevDashboard" policy in Program.cs.
-/// Authentication is intentionally omitted (demo / local usage only).
+/// CORS is handled globally by the "Frontend" policy in Program.cs.
+/// There is no authentication (public demo). Start/stop are rate limited per IP
+/// and every run stops by itself (Simulation:MaxMinutes, Simulation:IdleStopMinutes).
 /// </summary>
 [ApiController]
 [Route("api/[controller]")]
 public sealed class SimulationController : ControllerBase
 {
-    private readonly SimulationService _simulation;
+    private readonly ISimulationService _simulation;
     private readonly ILogger<SimulationController> _logger;
 
-    public SimulationController(SimulationService simulation, ILogger<SimulationController> logger)
+    public SimulationController(ISimulationService simulation, ILogger<SimulationController> logger)
     {
         _simulation = simulation;
         _logger     = logger;
@@ -49,8 +51,10 @@ public sealed class SimulationController : ControllerBase
     /// Returns 409 Conflict if the simulation is already running.
     /// </summary>
     [HttpPost("start")]
+    [EnableRateLimiting(Program.SimulationRatePolicy)]
     [ProducesResponseType(typeof(SimulationStatusResponse), StatusCodes.Status200OK)]
     [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status409Conflict)]
+    [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status429TooManyRequests)]
     public IActionResult Start()
     {
         bool started = _simulation.Start();
@@ -76,8 +80,10 @@ public sealed class SimulationController : ControllerBase
     /// Returns 409 Conflict if the simulation is already stopped.
     /// </summary>
     [HttpPost("stop")]
+    [EnableRateLimiting(Program.SimulationRatePolicy)]
     [ProducesResponseType(typeof(SimulationStatusResponse), StatusCodes.Status200OK)]
     [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status409Conflict)]
+    [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status429TooManyRequests)]
     public async Task<IActionResult> Stop()
     {
         bool stopped = await _simulation.StopAsync();
@@ -103,7 +109,9 @@ public sealed class SimulationController : ControllerBase
             IsRunning:     status.IsRunning,
             StartedAt:     status.StartedAt,
             PacketsSent:   status.PacketsSent,
-            SensorsActive: status.SensorsActive);
+            SensorsActive: status.SensorsActive,
+            StopReason:    status.StopReason,
+            MaxMinutes:    status.MaxMinutes);
 }
 
 /// <summary>Response DTO for all simulation endpoints.</summary>
@@ -111,8 +119,12 @@ public sealed class SimulationController : ControllerBase
 /// <param name="StartedAt">UTC time the current run started, or null if stopped.</param>
 /// <param name="PacketsSent">Total packets written to the channel in the current run.</param>
 /// <param name="SensorsActive">Number of concurrent sensor tasks.</param>
+/// <param name="StopReason">Why the last run ended: "stopped", "max-duration" or "no-dashboard".</param>
+/// <param name="MaxMinutes">A run stops by itself after this many minutes.</param>
 public sealed record SimulationStatusResponse(
     bool            IsRunning,
     DateTimeOffset? StartedAt,
     long            PacketsSent,
-    int             SensorsActive);
+    int             SensorsActive,
+    string?         StopReason,
+    double          MaxMinutes);

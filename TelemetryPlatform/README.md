@@ -33,9 +33,27 @@ dotnet build TelemetryPlatform.sln
 dotnet run --project src/TelemetryPlatform.Api
 ```
 
-- API Base URL: `http://localhost:5000`
-- SignalR Hub: `ws://localhost:5000/hubs/telemetry`
-- Swagger Docs: `http://localhost:5000/swagger`
+- API Base URL: `http://localhost:8080` (or `$PORT` if set)
+- SignalR Hub: `ws://localhost:8080/hubs/telemetry`
+- Swagger Docs: `http://localhost:8080/swagger` (Development only, or `Api__EnableSwagger=true`)
+
+No database is needed to run it: without `ConnectionStrings__TelemetryDb` / `DATABASE_URL`
+the API starts with persistence off and `/health` shows `"db": "not configured"`.
+For a local database, store the connection string as a user secret (Development only):
+
+```bash
+dotnet user-secrets --project src/TelemetryPlatform.Api set "ConnectionStrings:TelemetryDb" "Host=localhost;Database=telemetry;Username=postgres;Password=<your local password>"
+```
+
+## Load test
+
+```bash
+dotnet run -c Release --project tools/LoadTest -- --rate 1000 --seconds 30
+```
+
+Pushes packets through the same channel → worker → anomaly detection → SignalR broadcast
+path as the API and prints ingest rate, latency percentiles, queue depth and drops.
+See the root README for measured numbers.
 
 ---
 

@@ -4,16 +4,16 @@ using System.Runtime.InteropServices;
 namespace TelemetryPlatform.Domain.ValueObjects;
 
 /// <summary>
-/// Immutable, 16-byte hot-path value object for a single sensor reading.
-/// 
-/// Memory layout (verified by StructLayoutAttribute + Unsafe.SizeOf assertion in tests):
+/// Immutable, 20-byte hot-path value object for a single sensor reading.
+///
+/// Memory layout (StructLayout Sequential, Pack = 1; size asserted in tests):
 ///
 ///   offset  0 │ long   Timestamp  │ 8 bytes │ Unix milliseconds since epoch
-///   offset  8 │ double Value      │ 8 bytes │ Engineering-unit reading (psi, °C, mm/s …)
+///   offset  8 │ double Value      │ 8 bytes │ Engineering-unit reading (psi, g/s, mm …)
 ///   offset 16 │ short  SensorId   │ 2 bytes │ Numeric ID (max 32,767 sensors per rig)
-///   offset 18 │ short  Flags      │ 2 bytes │ Reserved: bit 0 = spike-injected, bit 1 = anomaly-flagged
+///   offset 18 │ short  Flags      │ 2 bytes │ bit 0 = spike-injected, bit 1 = anomaly-flagged
 ///              └───────────────────┘
-///   Total  = 16 bytes (2× sizeof(long) + sizeof(short)*2)
+///   Total  = 20 bytes (no padding because of Pack = 1)
 ///
 /// Why long Timestamp (not DateTime)?
 ///   DateTime carries a hidden DateTimeKind in its top 2 bits — ambiguous in cross-system
@@ -21,14 +21,12 @@ namespace TelemetryPlatform.Domain.ValueObjects;
 ///   round-trips to DateTimeOffset via DateTimeOffset.FromUnixTimeMilliseconds() when needed.
 ///
 /// Why short SensorId (not Guid)?
-///   Aerospace test rigs have O(10–100) sensors per session — well within short range.
-///   Guid would add 14 bytes of padding, quadrupling the struct size and quartering
-///   cache-line utilisation during Channel drain.
+///   Test rigs have O(10–100) sensors per session — well within short range.
+///   A Guid would almost double the struct size.
 ///
-/// Why 16 bytes?
-///   A CPU cache line is 64 bytes.  At 16 bytes, 4 TelemetryPoints pack into a single
-///   cache line.  At 1 000 packets/sec the processor fetches 250 cache lines/sec instead
-///   of 1 000 — a 4× reduction in cache-miss pressure on the processing background service.
+/// Why packed?
+///   Without Pack = 1 the runtime pads the struct to 24 bytes. At 20 bytes, three points
+///   fit in a 64-byte cache line and the channel buffer stays compact.
 /// </summary>
 [StructLayout(LayoutKind.Sequential, Pack = 1)]
 public readonly struct TelemetryPoint : IEquatable<TelemetryPoint>
